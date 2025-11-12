@@ -4,6 +4,12 @@ import os
 from pathlib import Path
 import numpy as np
 from roboflow import Roboflow
+import json
+from dotenv import load_dotenv
+import time
+
+# Load environment variables from .env file
+load_dotenv()
 
 def setup_roboflow(download_dataset=False, version_number=2):
     """
@@ -19,12 +25,16 @@ def setup_roboflow(download_dataset=False, version_number=2):
     print("Setting up Roboflow...")
     rf = Roboflow(api_key=os.getenv("ROBOFLOW_KEY"))
     project = rf.workspace("fieldsync-computer-vision").project("site-signage-nn933")
+    
+    # Get the version with trained model
     print(f"Loading version: {version_number}")
     version = project.version(version_number)
+    
+    # Get the model
     print("Loading model...")
     try:
         model = version.model
-        print(f"Model loaded successfully (RF-DETR Nano)")
+        print(f"✓ Model loaded successfully (RF-DETR Nano)")
         print(f"  mAP@50: 87.8%")
         print(f"  Precision: 91.7%")
         print(f"  Recall: 75.0%")
@@ -55,11 +65,14 @@ def get_images_from_dataset(dataset_path, split="train"):
     """
     if dataset_path is None:
         print("No dataset path provided")
-        return []  
-    image_folder = Path(dataset_path) / split   
+        return []
+    
+    image_folder = Path(dataset_path) / split
+    
     if not image_folder.exists():
         print(f"Warning: {image_folder} does not exist")
-        return []  
+        return []
+    
     # Get all image files
     image_extensions = ['*.jpg', '*.jpeg', '*.png', '*.bmp']
     image_paths = []
@@ -87,7 +100,7 @@ def get_administrative_signs(model, image_path, confidence_threshold=0.4):
     
     # Check and resize image if needed to avoid 413 error
     image = cv2.imread(image_path)
-    max_dimension = 1024  # Maximum dimension for API
+    max_dimension = 640  # Reduced from 1024 to avoid API limits
     
     height, width = image.shape[:2]
     if max(height, width) > max_dimension:
@@ -99,9 +112,9 @@ def get_administrative_signs(model, image_path, confidence_threshold=0.4):
         # Resize image
         resized_image = cv2.resize(image, (new_width, new_height))
         
-        # Save temporarily
+        # Save temporarily with lower quality
         temp_path = str(Path(image_path).parent / f"temp_{Path(image_path).name}")
-        cv2.imwrite(temp_path, resized_image)
+        cv2.imwrite(temp_path, resized_image, [cv2.IMWRITE_JPEG_QUALITY, 85])
         
         print(f"  Resized image from {width}x{height} to {new_width}x{new_height}")
         prediction_path = temp_path
@@ -110,12 +123,23 @@ def get_administrative_signs(model, image_path, confidence_threshold=0.4):
         prediction_path = image_path
         scale_factor = 1.0
     
-    # Run inference
+    # Run inference with hosted parameter
     print(f"Running sign detection on {Path(image_path).name}...")
-    predictions = model.predict(prediction_path, confidence=confidence_threshold).json()
+    try:
+        predictions = model.predict(
+            prediction_path, 
+            confidence=confidence_threshold,
+            overlap=30
+        ).json()
+    except Exception as e:
+        print(f"  Error during prediction: {e}")
+        # Clean up temp file
+        if prediction_path != image_path and os.path.exists(prediction_path):
+            os.remove(prediction_path)
+        raise
     
     # Clean up temp file
-    if prediction_path != image_path:
+    if prediction_path != image_path and os.path.exists(prediction_path):
         os.remove(prediction_path)
     
     # Filter for administrative signs - use exact class name from your dataset
@@ -322,12 +346,17 @@ def process_images(image_paths, output_folder="annotated_images", ocr_confidence
         sign_confidence: Minimum sign detection confidence
         roboflow_model: Pre-initialized Roboflow model (optional)
     """
+    # Start overall timer
+    overall_start_time = time.time()
+    
     # Handle single image path
     if isinstance(image_paths, str):
         image_paths = [image_paths]
     
     # Initialize models
     print("Initializing models...")
+    model_init_start = time.time()
+    
     if roboflow_model is None:
         print("Error: Roboflow model not provided and initialization failed")
         return
@@ -335,31 +364,47 @@ def process_images(image_paths, output_folder="annotated_images", ocr_confidence
     print("Initializing EasyOCR reader...")
     ocr_reader = easyocr.Reader(['en'])
     
+    model_init_time = time.time() - model_init_start
+    print(f"Model initialization took: {model_init_time:.2f} seconds")
+    
     results_summary = []
     
     # Process each image
     for image_path in image_paths:
+        image_start_time = time.time()
+        
         print(f"\n{'='*60}")
         print(f"Processing: {Path(image_path).name}")
         print(f"{'='*60}")
         
         # Step 1: Detect administrative signs
+        detection_start = time.time()
         admin_signs = get_administrative_signs(roboflow_model, image_path, sign_confidence)
+        detection_time = time.time() - detection_start
         
         if not admin_signs:
-            print(f"  ⚠ No administrative signs found in {Path(image_path).name}")
+            print(f"No administrative signs found in {Path(image_path).name}")
+            image_time = time.time() - image_start_time
+            print(f"Image processing time: {image_time:.2f}s (detection: {detection_time:.2f}s)")
             continue
         
         # Step 2: Run OCR on administrative signs
         print(f"Running OCR on administrative signs...")
+        ocr_start = time.time()
         ocr_results = run_ocr_on_signs(ocr_reader, image_path, admin_signs, ocr_confidence)
+        ocr_time = time.time() - ocr_start
         
         # Step 3: Draw and save annotated image
         print(f"Creating annotated image...")
+        annotation_start = time.time()
         output_path = draw_annotated_image(image_path, ocr_results, output_folder)
+        annotation_time = time.time() - annotation_start
+        
+        # Calculate total time for this image
+        image_time = time.time() - image_start_time
         
         # Print results
-        print(f"\n  📄 OCR Results:")
+        print(f"\nOCR Results:")
         for result in ocr_results:
             print(f"    Text: {result['text']}")
             print(f"    Confidence: {result['confidence']:.2%}")
@@ -367,22 +412,50 @@ def process_images(image_paths, output_folder="annotated_images", ocr_confidence
             print(f"    {'-'*50}")
         
         print(f"\n  ✓ Saved: {output_path}")
+        print(f"\nTiming Breakdown:")
+        print(f"    • Sign Detection: {detection_time:.2f}s")
+        print(f"    • OCR Processing: {ocr_time:.2f}s")
+        print(f"    • Annotation: {annotation_time:.2f}s")
+        print(f"    • Total Image Time: {image_time:.2f}s")
         
         results_summary.append({
             'image': Path(image_path).name,
             'admin_signs': len(admin_signs),
             'ocr_detections': len(ocr_results),
-            'output': output_path
+            'output': output_path,
+            'detection_time': detection_time,
+            'ocr_time': ocr_time,
+            'annotation_time': annotation_time,
+            'total_time': image_time
         })
+    
+    # Calculate overall timing
+    overall_time = time.time() - overall_start_time
+    processing_time = overall_time - model_init_time
     
     # Final summary
     print(f"\n{'='*60}")
     print(f"PROCESSING COMPLETE")
     print(f"{'='*60}")
-    print(f"Processed {len(results_summary)} images")
+    print(f"Images processed: {len(results_summary)}")
     print(f"Total administrative signs: {sum(r['admin_signs'] for r in results_summary)}")
     print(f"Total OCR detections: {sum(r['ocr_detections'] for r in results_summary)}")
-    print(f"Annotated images saved to: {output_folder}/")
+    print(f"\nTIMING SUMMARY:")
+    print(f"  • Model initialization: {model_init_time:.2f}s")
+    print(f"  • Image processing: {processing_time:.2f}s")
+    print(f"  • Total time: {overall_time:.2f}s")
+    
+    if results_summary:
+        avg_detection = sum(r['detection_time'] for r in results_summary) / len(results_summary)
+        avg_ocr = sum(r['ocr_time'] for r in results_summary) / len(results_summary)
+        avg_total = sum(r['total_time'] for r in results_summary) / len(results_summary)
+        
+        print(f"\n  Average per image:")
+        print(f"    • Detection: {avg_detection:.2f}s")
+        print(f"    • OCR: {avg_ocr:.2f}s")
+        print(f"    • Total: {avg_total:.2f}s")
+    
+    print(f"\nAnnotated images saved to: {output_folder}/")
 
 def main():
     # Option 1: Process images from Roboflow dataset
@@ -403,7 +476,7 @@ def main():
             if image_paths:
                 # Process first 5 images as example (remove [:5] to process all)
                 process_images(
-                    image_paths[:5], 
+                    image_paths, 
                     ocr_confidence=0.5, 
                     sign_confidence=0.4,
                     roboflow_model=model
