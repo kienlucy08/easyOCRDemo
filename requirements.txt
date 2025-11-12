@@ -1,0 +1,5 @@
+easyocr
+numpy
+opencv-python
+torch
+pillow

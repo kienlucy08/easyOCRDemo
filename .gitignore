@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.env
+venv/
+ENV/
+.venv
+
+# image folders
+/Site-Signage-1
+/Site-Signage-2
+
+# EasyOCR models
+.EasyOCR/
+
+# IDE
+.vscode/
+.idea/
+
+# Images (optional - remove if you want to track images)
+*.jpg
+*.png
+*.jpeg
